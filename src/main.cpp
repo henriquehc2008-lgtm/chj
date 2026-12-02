@@ -4,6 +4,8 @@
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_BMP280.h>
 #include "gy91_imu.h"
+#include "recording.h"
+#include "web_server.h"
 
 // Pinagem da placa HW-724 (ESP32 + OLED 0.96" SSD1306) e módulo GY-91
 constexpr int PIN_I2C_SDA = 5;
@@ -80,7 +82,19 @@ void renderHeader(const char *title) {
     display.setTextColor(SSD1306_BLACK);
     display.setTextSize(1);
     display.setCursor(2, 1);
-    display.print(title);
+
+    if (Recording::isRecordingActive()) {
+        const RecordingStatus st = Recording::getStatus();
+        char recHdr[24];
+        snprintf(recHdr, sizeof(recHdr), "REC %2lu/%2lus",
+                 static_cast<unsigned long>(st.elapsedMs / 1000),
+                 static_cast<unsigned long>(st.targetDurationMs / 1000));
+        display.print(recHdr);
+    } else if (!WebSrv::isActive()) {
+        display.print(F("ERRO WIFI AP"));
+    } else {
+        display.print(title);
+    }
 
     char pageBuf[8];
     snprintf(pageBuf, sizeof(pageBuf), "%u/%u", currentPage + 1, TOTAL_PAGES);
@@ -282,6 +296,27 @@ void setup() {
     } else {
         Serial.println(F("[BMP280] Nao detectado em 0x76/0x77 (seguindo apenas com IMU)."));
     }
+
+    // Inicializa armazenamento LittleFS e audita gravações anteriores/incompletas
+    const bool fsOk = Recording::beginStorage();
+
+    // Inicializa Wi-Fi Access Point e servidor HTTP
+    const bool wifiOk = WebSrv::begin();
+
+    if (oledReady) {
+        display.clearDisplay();
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(0, 4);
+        display.printf("LittleFS: %s\n", fsOk ? "OK" : "ERRO");
+        display.printf("WiFi AP:  %s\n", wifiOk ? "ATIVO" : "FALHOU");
+        display.printf("SSID: %s\n", WIFI_AP_SSID);
+        display.printf("Pass: %s\n", WIFI_AP_PASS);
+        display.printf("IP:   %s\n", WebSrv::apIpString().c_str());
+        display.println(F("Pronto (10Hz / 20s)"));
+        display.display();
+        delay(2500);
+    }
 }
 
 void loop() {
@@ -319,8 +354,22 @@ void loop() {
             bmpAltM = bmp.readAltitude(SEA_LEVEL_HPA);
         }
 
+        SensorSnapshot snap;
+        snap.imuConnected = imu.isConnected();
+        snap.imuChipName  = imu.chipName();
+        snap.imu          = imuData;
+        snap.bmpReady     = bmpReady;
+        snap.bmpTempC     = bmpTempC;
+        snap.bmpPressHpa  = bmpPressHpa;
+        snap.bmpAltM      = bmpAltM;
+        snap.lastReadMs   = now;
+        WebSrv::updateSensorSnapshot(snap);
+
         renderOled();
     }
+
+    Recording::update(now, imuData, imu.isConnected(), bmpReady, bmpTempC, bmpPressHpa, bmpAltM);
+    WebSrv::handleClient();
 
     if (now - lastSerialMs >= SERIAL_INTERVAL_MS) {
         lastSerialMs = now;
